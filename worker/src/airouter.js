@@ -27,11 +27,13 @@ const enc = new TextEncoder();
 export async function cacheKey(kind, prompt) { const b = await crypto.subtle.digest('SHA-256', enc.encode(kind + '\n' + prompt)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''); }
 
 const choice = o => o?.choices?.[0]?.message?.content ?? o?.choices?.[0]?.text;
-export function textOf(out) { const r = out && (out.response ?? out.result ?? choice(out)); return (r && typeof r === 'object' ? JSON.stringify(r) : String(r ?? '')).trim(); }
+// AIROUTER-EMPTY-1: a reasoning model (glm-4.7-flash) can answer with response "" and the text in choices; '??' stopped at the empty string,
+// so 21 good-cost replies in three days were scored 'empty reply'. Take the first non-empty field instead.
+export function textOf(out) { for (const r of [out?.response, out?.result, choice(out), out?.choices?.[0]?.message?.reasoning_content]) { if (r == null) continue; const t = (typeof r === 'object' ? JSON.stringify(r) : String(r)).trim(); if (t) return t; } return ''; }
 // Deterministic reply check (same signals as the tick's REPLY-GATE-1): returns a reason or null.
 export function replyProblem(res, text) {
   const t = String(text || '').trim();
-  if (!t) return 'empty reply';
+  if (!t) return 'empty reply' + (res && typeof res === 'object' && Object.keys(res).length ? ' (keys: ' + Object.keys(res).join(',').slice(0, 80) + (res.choices && res.choices[0] ? '; finish: ' + res.choices[0].finish_reason + '; msg: ' + Object.keys(res.choices[0].message || {}).join(',') : '') + ')' : '');  // AIROUTER-EMPTY-2: say what shape came back, so the next empty reply is diagnosed from the log
   if (((res && res.choices && res.choices[0] && res.choices[0].finish_reason) || (res && res.finish_reason)) === 'length') return 'cut off at max_tokens';
   const lines = t.split('\n').map(l => l.trim()).filter(Boolean);
   if (lines.length >= 10 && new Set(lines).size / lines.length < 0.3) return 'repeated lines';
