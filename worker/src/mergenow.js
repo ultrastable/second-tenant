@@ -10,7 +10,9 @@
 //   clean and green (GREEN-GUARD-1) -> squash-merged on the exact head commit.
 // Every call is counted against the invocation's subrequest budget (Workers Free: 50 per invocation).
 import { notGreen } from './greenguard.js';
-import { GENERATED } from './generated.js';
+import { heldByComment } from './holds.js';  // HOLD-COMMENT-1
+import { GENERATED, isGenerated } from './generated.js';
+import { ghFetch, mergedAnyway } from './ghfetch.js';  // GH-RETRY-1
 
 const API = 'https://api.github.com';
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -20,7 +22,7 @@ export function makeGh(f, token, cap = 40) {
   const gh = async (method, path, body) => {
     if (calls >= cap) return { ok: false, status: 0, json: null, stopped: true };
     calls++;
-    const r = await f(API + path, { method, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'ultrastable-mergenow', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const r = await ghFetch(f, API + path, { method, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'ultrastable-mergenow', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     const t = await r.text(); let json = null; try { json = t ? JSON.parse(t) : null; } catch { json = t; }
     return { ok: r.ok, status: r.status, json };
   };
@@ -51,7 +53,7 @@ export async function reconcile(gh, repo, pr, { generated = GENERATED } = {}) {
   const tree = [];
   for (const f of files.json) {
     const p = f.filename;
-    if (generated.includes(p)) {
+    if (isGenerated(p, generated)) {  // GENERATED-BY-PATTERN-1: a named file or a class of generator-owned files
       const m = await content(gh, repo, p, 'main');
       if (m.error) return { result: 'error', why: m.error };
       tree.push(m.missing ? { path: p, mode: '100644', type: 'blob', sha: null } : { path: p, mode: '100644', type: 'blob', sha: m.sha });
@@ -102,6 +104,8 @@ export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, 
     let d = (await gh('GET', `/repos/${repo}/pulls/${n}`)).json;
     if (!d || d.state !== 'open' || d.base?.ref !== 'main') continue;
     if ((d.labels || []).some(l => l.name === 'hold')) { out.held.push(`${tag} hold`); continue; }
+    const commentHold = await heldByComment(gh, repo, n);  // HOLD-COMMENT-1 (US-33-R103): a HOLD: comment holds as the label does
+    if (commentHold) { out.held.push(`${tag} ${commentHold}`); continue; }
     if (d.draft) {
       const r = await gh('POST', `/repos/${repo}/pulls/${n}/ready_for_review`);
       if (r.ok) out.readied.push(tag);
@@ -126,6 +130,7 @@ export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, 
     const hold = await notGreen(f, token, repo, d.head.sha, (ff, t, m, path) => gh(m, path));  // GREEN-GUARD-1
     if (hold) { out.held.push(`${tag} ${hold}`); continue; }
     const m = await gh('PUT', `/repos/${repo}/pulls/${n}/merge`, { merge_method: 'squash', sha: d.head.sha });
+    if (!m.ok && !m.stopped && await mergedAnyway(gh, repo, n, m.status)) m.ok = true;  // GH-RETRY-1
     (m.ok ? out.merged : out.errors).push(m.ok ? tag : `${tag} merge ${m.status} ${(m.json && m.json.message || '').slice(0, 80)}`);
   }
   out.calls = gh.calls();

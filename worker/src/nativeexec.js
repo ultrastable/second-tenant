@@ -7,7 +7,8 @@ import { runCodeAgent } from './codeagent.js';
 import { tenantOf } from './tenant.js';  // Q-TENANT-row-isolation: the D1 lane takes only this runtime's own needs-code items
 
 const API = 'https://api.github.com';
-export const PROTECTED = ['.github/', 'autonomy/', 'doctrine/server-side.json'];
+// KILL-SWITCH-GUARD-1: the two kill switches are data a model must never rewrite (#2661 replaced actions-budget.json with an unrelated config)
+export const PROTECTED = ['.github/', 'autonomy/', 'doctrine/server-side.json', 'actions-budget.json', 'ops/halt.json'];
 export const MAX_FILES = 3, MAX_BYTES = 60000, CANDIDATES = 6;
 
 export function guard(files) {
@@ -40,7 +41,21 @@ export function stubGuard(files, isNew) {
     const p = String(f.path);
     if (isNew(p) && !CODE_ROOTS.some(r => p.startsWith(r))) throw new Error('stub: new file outside the directories the repository runs (' + p + ')');
     if (isNew(p) && /\.(m?js|py)$/.test(p) && STUB_RE.test(f.content)) throw new Error('stub: ' + p + ' carries placeholder bodies, not an implementation');
+    if (isNew(p) && !RUN_EXT.test(p)) throw new Error('unfit: ' + p + ' is a file type this repository does not run or read');
+    if (isNew(p) && LOOKS_LIKE_TEST.test(p) && !RUN_TEST.test(p)) throw new Error('unfit: ' + p + ' is a test no runner here collects (tests are *.test.js, *.test.mjs or test_*.py)');
   }
+}
+// NATIVE-FIT-1 (measured 2026-11-28..30): three worker pull requests sat open and red while nothing else of the system's own merged. #2922 added
+// tests/server/connector/health/probe.test.ts and #2924 tests/roadmap/agent-scoreboard-close.spec.ts (TypeScript and vitest, which this repository
+// does not have; the checks refuse the file type), and #2895 added agents/a2a-v1.0-agent.json alone, a file no code reads, naming a model that does
+// not exist. Each held a slot of the agent PR cap for days. Two rules above refuse a new file of a type or test name nothing here runs. The rule
+// below refuses a change made only of new files unless one of them is collected without being imported: a test a runner finds, or a migration.
+export const RUN_EXT = /\.(?:m?js|py|json|jsonl|sql|md|txt|html|css|svg|toml|sh)$/;
+export const LOOKS_LIKE_TEST = /\.(?:test|spec)\.[a-z]+$|(?:^|\/)test_[^/]*$/;
+export const RUN_TEST = /\.test\.m?js$|(?:^|\/)test_[^/]+\.py$/;
+export const SELF_COLLECTED = /\.test\.m?js$|(?:^|\/)test_[^/]+\.py$|\/migrations\/\d+_[^/]+\.sql$/;
+export function orphanGuard(files, isNew) {
+  if (files.every(f => isNew(f.path)) && !files.some(f => SELF_COLLECTED.test(String(f.path)))) throw new Error('orphan: the change only adds files that nothing in the repository reads or runs (' + files.map(f => f.path).join(', ').slice(0, 120) + '); change the code that uses them in the same change, or add their test');
 }
 const exportsOf = t => new Set([...t.matchAll(/export\s+(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)/g)].map(m => m[1]));
 export function shrinkGuard(path, before, after) {
@@ -72,7 +87,7 @@ const unb64 = s => decodeURIComponent(escape(atob(s.replace(/\n/g, ''))));
 export function buildPrompt(item, current) {
   return `You are the Ultrastable executor. Make the smallest complete change that closes this item.\n\nITEM ${item.id}: ${item.title}\n${item.body}\n\n` +
     (current ? `CURRENT ${current.path}:\n${current.content.slice(0, 20000)}\n\n` : '') +
-    `Answer with one JSON object only: {"summary": string, "files": [{"path": string, "content": string}]} (full file contents, at most ${MAX_FILES} files, never under .github/ or autonomy/). The change must be code, tests or data that code reads: a change that only adds documents, specs or subtask records is refused.`;
+    `Answer with one JSON object only: {"summary": string, "files": [{"path": string, "content": string}]} (full file contents, at most ${MAX_FILES} files, never under .github/ or autonomy/). The change must be code, tests or data that code reads: a change that only adds documents, specs or subtask records is refused. This repository runs JavaScript (.js, .mjs) and Python only: no TypeScript and no vitest or jest. Tests are *.test.js run by node:test, or test_*.py run by unittest. A new file must be used: edit the existing file that imports or reads it in the same change, or add its test; a change that only adds a file nothing reads is refused.`;
 }
 
 export const nativeProvider = {
@@ -107,7 +122,7 @@ export async function runNative(env, { fetchImpl = fetch, agent = runCodeAgent, 
   return { ok: true, detail: 'idle: repo queue worked and no needs-code item in the backlog' + (last && last.note ? ' (' + last.note + ')' : '') };
 }
 
-function github(env, fetchImpl) {
+export function github(env, fetchImpl) {
   const repo = env.GITHUB_REPO || 'ultrastable/ultrastable';
   const call = async (method, path, body) => {
     const r = await fetchImpl(API + path, { method, headers: { authorization: 'Bearer ' + env.GITHUB_DISPATCH_TOKEN, accept: 'application/vnd.github+json', 'user-agent': 'ultrastable-native-executor', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
@@ -118,7 +133,7 @@ function github(env, fetchImpl) {
   return { repo, call, file };
 }
 
-async function openPr({ repo, call, file }, { id, branch, change, title, extraBody = '' }) {
+export async function openPr({ repo, call, file }, { id, branch, change, title, extraBody = '' }) {
   const main = await call('GET', `/repos/${repo}/git/ref/heads/main`);
   if (!main.ok) return { ok: false, detail: 'cannot read main ref ' + main.status };
   const mk = await call('POST', `/repos/${repo}/git/refs`, { ref: `refs/heads/${branch}`, sha: main.json.object.sha });
@@ -156,7 +171,7 @@ export async function runDbQueue(env, { fetchImpl = fetch, agent = runCodeAgent,
     change = await agent(env, buildPrompt({ id: it.id, title: it.title, body }, cur)); guard(change.files);
     const fresh = new Set();
     for (const f of change.files) { const old = await gh.file(f.path); if (!old) fresh.add(f.path); shrinkGuard(f.path, old && old.content, f.content); }
-    substanceGuard(change.files, p => fresh.has(p)); stubGuard(change.files, p => fresh.has(p));
+    substanceGuard(change.files, p => fresh.has(p)); stubGuard(change.files, p => fresh.has(p)); orphanGuard(change.files, p => fresh.has(p));
   } catch (e) {
     const why = String(e && e.message).slice(0, 200);
     await db.prepare(`UPDATE items SET blocker = ?, updated_at = datetime('now') WHERE id = ?`).bind(`needs-code: worker-native attempt failed (${why}); retried after the other candidates`, it.id).run();
@@ -198,7 +213,7 @@ async function runRepoQueue(env, { fetchImpl = fetch, agent = runCodeAgent } = {
       change = await agent(env, buildPrompt({ id: row.id, title: item.title, body: item.body }, cur)); guard(change.files);
       const fresh = new Set();
       for (const f of change.files) { const old = await file(f.path); if (!old) fresh.add(f.path); shrinkGuard(f.path, old && old.content, f.content); }
-      substanceGuard(change.files, p => fresh.has(p)); stubGuard(change.files, p => fresh.has(p));
+      substanceGuard(change.files, p => fresh.has(p)); stubGuard(change.files, p => fresh.has(p)); orphanGuard(change.files, p => fresh.has(p));
     }
     catch (e) { return { ok: false, detail: `${row.id}: ${String(e && e.message).slice(0, 200)}` }; }
     const main = await call('GET', `/repos/${repo}/git/ref/heads/main`);
