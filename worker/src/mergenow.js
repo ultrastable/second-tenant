@@ -10,7 +10,9 @@
 //   clean and green (GREEN-GUARD-1) -> squash-merged on the exact head commit.
 // Every call is counted against the invocation's subrequest budget (Workers Free: 50 per invocation).
 import { notGreen } from './greenguard.js';
-import { GENERATED } from './generated.js';
+import { heldByComment } from './holds.js';  // HOLD-COMMENT-1
+import { GENERATED, isGenerated } from './generated.js';
+import { ghFetch, mergedAnyway } from './ghfetch.js';  // GH-RETRY-1
 
 const API = 'https://api.github.com';
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -20,7 +22,7 @@ export function makeGh(f, token, cap = 40) {
   const gh = async (method, path, body) => {
     if (calls >= cap) return { ok: false, status: 0, json: null, stopped: true };
     calls++;
-    const r = await f(API + path, { method, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'ultrastable-mergenow', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const r = await ghFetch(f, API + path, { method, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'ultrastable-mergenow', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
     const t = await r.text(); let json = null; try { json = t ? JSON.parse(t) : null; } catch { json = t; }
     return { ok: r.ok, status: r.status, json };
   };
@@ -51,7 +53,7 @@ export async function reconcile(gh, repo, pr, { generated = GENERATED } = {}) {
   const tree = [];
   for (const f of files.json) {
     const p = f.filename;
-    if (generated.includes(p)) {
+    if (isGenerated(p, generated)) {  // GENERATED-BY-PATTERN-1: a named file or a class of generator-owned files
       const m = await content(gh, repo, p, 'main');
       if (m.error) return { result: 'error', why: m.error };
       tree.push(m.missing ? { path: p, mode: '100644', type: 'blob', sha: null } : { path: p, mode: '100644', type: 'blob', sha: m.sha });
@@ -86,7 +88,17 @@ export async function reconcile(gh, repo, pr, { generated = GENERATED } = {}) {
 }
 
 // One pass over the given PRs (or every open PR into main when none are named). Returns what it did per PR.
-export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, cap = 40, wait = sleep, maxReconcile = 1 }) {
+// MERGE-ROTATE-1 (2026-12-01): a pass over every open PR (main moved) walked them newest first and stopped at the call cap after about eight, so
+// with thirty open the older ones were never read ("#3108 null") or held on a refused call ("#3121 check-runs 0"); green, approved PRs waited
+// over an hour while newer ones merged. A full pass now starts at an offset that moves every minute, and stops when the budget is spent instead
+// of recording holds it never checked, so successive passes reach every open PR.
+export function rotate(list, now = Date.now()) {
+  if (!list.length) return list;
+  const k = Math.floor(now / 60000) % list.length;
+  return list.slice(k).concat(list.slice(0, k));
+}
+
+export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, cap = 40, wait = sleep, maxReconcile = 1, now = Date.now() }) {
   const out = { repo, merged: [], reconciled: [], refreshed: [], approved: [], readied: [], held: [], conflicts: [], errors: [] };
   if (!token) return { ...out, status: 'no-token' };
   const gh = makeGh(f, token, cap);
@@ -94,14 +106,17 @@ export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, 
   if (!list) {
     const r = await gh('GET', `/repos/${repo}/pulls?state=open&base=main&per_page=30`);
     if (!r.ok) return { ...out, status: 'error', errors: [`pulls ${r.status}`] };
-    list = (r.json || []).map(p => p.number);
+    list = rotate((r.json || []).map(p => p.number), now);
   }
   let reconciles = 0;
   for (const n of list) {
     const tag = `${repo}#${n}`;
+    if (gh.calls() >= cap - 3) { out.unreached = list.slice(list.indexOf(n)).map(x => `${repo}#${x}`); break; }  // MERGE-ROTATE-1: the next pass starts elsewhere
     let d = (await gh('GET', `/repos/${repo}/pulls/${n}`)).json;
     if (!d || d.state !== 'open' || d.base?.ref !== 'main') continue;
     if ((d.labels || []).some(l => l.name === 'hold')) { out.held.push(`${tag} hold`); continue; }
+    const commentHold = await heldByComment(gh, repo, n);  // HOLD-COMMENT-1 (US-33-R103): a HOLD: comment holds as the label does
+    if (commentHold) { out.held.push(`${tag} ${commentHold}`); continue; }
     if (d.draft) {
       const r = await gh('POST', `/repos/${repo}/pulls/${n}/ready_for_review`);
       if (r.ok) out.readied.push(tag);
@@ -116,7 +131,12 @@ export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, 
       (r.result === 'resolved' ? out.reconciled : r.result === 'code-conflict' ? out.conflicts : out.errors).push(`${tag}${r.why ? ' ' + r.why : ''}`);
       continue;  // the new head raises its checks; the check_suite event merges it
     }
-    if (st === 'behind') { const u = await gh('PUT', `/repos/${repo}/pulls/${n}/update-branch`, { expected_head_sha: d.head.sha }); (u.ok ? out.refreshed : out.errors).push(u.ok ? tag : `${tag} update ${u.status}`); continue; }
+    // LANE-NO-CANCEL-1 (issue 3053): update-branch pushes a new head, which cancels the checks already running on the old one, so a PR behind a busy main
+    // was refreshed again before any run could finish and never went green. A PR with a check still running is left to finish; it is refreshed after.
+    if (st === 'behind') {
+      const cr = await gh('GET', `/repos/${repo}/commits/${d.head.sha}/check-runs?per_page=100`);
+      if (cr.ok && (cr.json?.check_runs || []).some(c => c.status !== 'completed')) { out.held.push(`${tag} behind, checks running`); continue; }
+      const u = await gh('PUT', `/repos/${repo}/pulls/${n}/update-branch`, { expected_head_sha: d.head.sha }); (u.ok ? out.refreshed : out.errors).push(u.ok ? tag : `${tag} update ${u.status}`); continue; }
     // LANE-APPROVE-1: a pull_request run waiting in action_required is the required `checks`; approve it so it reports
     const waiting = await gh('GET', `/repos/${repo}/actions/runs?head_sha=${d.head.sha}&event=pull_request&status=action_required`);
     let ap = 0;
@@ -126,6 +146,7 @@ export async function mergeNow({ token, repo, numbers = null, fetch: f = fetch, 
     const hold = await notGreen(f, token, repo, d.head.sha, (ff, t, m, path) => gh(m, path));  // GREEN-GUARD-1
     if (hold) { out.held.push(`${tag} ${hold}`); continue; }
     const m = await gh('PUT', `/repos/${repo}/pulls/${n}/merge`, { merge_method: 'squash', sha: d.head.sha });
+    if (!m.ok && !m.stopped && await mergedAnyway(gh, repo, n, m.status)) m.ok = true;  // GH-RETRY-1
     (m.ok ? out.merged : out.errors).push(m.ok ? tag : `${tag} merge ${m.status} ${(m.json && m.json.message || '').slice(0, 80)}`);
   }
   out.calls = gh.calls();
