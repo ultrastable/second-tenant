@@ -2,10 +2,12 @@
 // Cron fires runTick; GET /health shows the last tick's four-line report.
 // Standard issue: first-party web analytics (analytics/analytics.js): /a.js beacon, /a/e collector, GET /api/analytics (bearer ANALYTICS_TOKEN).
 import { paced } from './pace.js';
-import { discoverRoute, heartbeat as directoryHeartbeat } from './discover.js';  // DISCOVER-1
+import { readSwitches, offReason, drill, lastDrill } from './switches.js';  // KILL-SWITCH-1
+import { footerHtml, discoverRoute, seedStatements, seedJsonLd, heartbeat as directoryHeartbeat } from './discover.js';  // DISCOVER-1
+import { readPlans } from './planner.js';  // PLAN-1
 import { withKnobs, readGoals, registerTenant, reportReadings, knobValues } from './goals.js';  // GOALS-1
 import { tune } from './roi.js';  // BOUNDARIES-1
-import { runTick, lastTickForHealth, METRICS, ensureItem } from './tick.js';
+import { runTick, lastTickForHealth, METRICS, ensureItem, wakeAllowed } from './tick.js';
 import { claimsReleasedUnworked24h } from './doer.js';
 import { runExecutor, noteExecutor } from './executor.js';
 import { runLane, githubBudget } from './lane.js';
@@ -50,6 +52,7 @@ import { importCredentials, reconcileBuffer, intakeInbox, seedLinkRows } from '.
 import { probe as probeAgents } from './codeagent.js';
 import { hiddenByHealthOnly, publicPage } from './visibility.js';
 import config from './config.js';
+import { tickRecency, stamp, probeStamps } from './recency.js';  // RECENCY-1
 import { backendRecord } from './errors.js';  // USER-BACKEND-1
 import { governedAI, budgetView, SHARES, halted, planOf } from './budget.js';
 import { recordSpend, readSpend, spendView } from './spend.js';  // SPEND-SOFT-1
@@ -66,6 +69,7 @@ import { createHosts, cloudflareHost, githubActionsHost, gcpHost, reporting, onP
 import { beat, watch, readPulse, failed, HEAVY_CADENCE_MIN } from './pulse.js';
 import { decide, healthView, readState } from './cutover.js';
 import { handleAppHost } from './apprepos.js';
+import { reconcileVisibility, pulseTenants, watchGhOnly, ghOnlyFailures } from './declared.js';  // DECLARED-LIVE-1
 import { readIgnition } from './ignition.js';
 import { loopHealth } from './critloop.js';
 import { routeEvent, verifySignature, EVENT_TABLE } from './events.js';
@@ -104,7 +108,7 @@ function hostRegistry(env, token, repo) {  // HOSTS-1: every host that can run t
   return createHosts(list, { db: env.DB });
 }
 
-export default {
+const app = {
   async scheduled(_event, env, ctx) {
     if (halted(config, env)) { ctx.waitUntil(beat(env.DB, 'halted', async () => ({ halted: true })).catch(e => console.error('halted beat', e && e.message))); return; }  // HALT-1: no loops, lane, executor, deploys or model calls
     // ACCOUNT-SPLIT-2: decide first whether this account's tick runs the loops (one primary across both Cloudflare accounts).
@@ -113,7 +117,7 @@ export default {
     const cut = await decide(env.DB, env, { githubOk }).catch(e => ({ run: (env.SLOT || 'primary') !== 'standby', notes: ['cutover check failed: ' + String(e && e.message).slice(0, 160)] }));
     await beat(env.DB, 'cutover', async () => ({ run: cut.run, slot: cut.slot, epoch: cut.epoch, promoted: Boolean(cut.promoted), notes: cut.notes })).catch(e => console.error('cutover beat', e && e.message));
     if (!cut.run) { if (env.SLOT === 'standby' || cut.slot !== 'primary') ctx.waitUntil(refreshDue(env.DB, env).catch(() => null)); return; }
-    ctx.waitUntil(directoryHeartbeat(env, config).then(r => { if (r.sent) console.log('directory heartbeat', r.status); }).catch(e => console.error('directory heartbeat', e && e.message)));  // DISCOVER-1: daily, opt-out-able
+    ctx.waitUntil(directoryHeartbeat(env, config).then(r => { if (r.sent) console.log('directory heartbeat', r.status, r.why || ''); if (r.stateError) console.error('directory registration state', r.stateError); }).catch(e => console.error('directory heartbeat', e && e.message)));  // DISCOVER-1: daily and from birth (BOOT-4), opt-out-able
     const gov = await aiFor(env);
     if (gov.state) console.log('budget', JSON.stringify({ mode: gov.state.mode, why: gov.state.why, neurons_today: Math.round(gov.state.usage.ai_neurons_today), cap: gov.state.allowance.ai_neurons_day }));
     const caps = capsFor(planOf(config, env));  // PLAN-1: paid plan, 1,000 planned subrequests and no rotation
@@ -132,7 +136,8 @@ export default {
       const tuningFree = await freeTierLevel(env.DB, Date.now(), planOf(config, env)).then(l => (l && l.resources) ? tune(Object.fromEntries(Object.entries(l.resources).map(([k, r]) => [k, r.frac]))) : null).catch(e => { console.error('tuning unread:', e && e.message); return null; });  // BOUNDARIES-1: applied to every paceable loop below
       const spendNow = await readSpend(env.DB);  // SPEND-SOFT-1: the spend throttle's pace knob stretches idle loops too; the larger stretch wins
       const tuningNow = spendNow.knobs && spendNow.knobs.pace > 1 && (!tuningFree || tuningFree.action !== 'slow' || tuningFree.pace_factor < spendNow.knobs.pace) ? { action: 'slow', pace_factor: spendNow.knobs.pace, text: `spend ${spendNow.level}` } : tuningFree;
-      const b = (loop, fn) => (caps.rotate && loop in LOOP_PHASE && LOOP_PHASE[loop] !== phase && !carried.has(loop)) ? Promise.resolve(undefined) : beat(env.DB, loop, async () => (loop in LOOP_PHASE && await paced(env.DB, loop, cycle, knobConfig, tuningNow)) || guard(loop, fn), { everyMin: loop in LOOP_PHASE && caps.rotate ? HEAVY_CADENCE_MIN : 10 }).then(r => { console.log(loop, JSON.stringify(r === undefined ? null : r)); return r; });
+      const switches = await readSwitches(env.DB, { env }).catch(e => { console.error('switches unread:', e && e.message); return {}; });  // KILL-SWITCH-1: an unreadable table stops nothing
+      const b = (loop, fn) => (caps.rotate && loop in LOOP_PHASE && LOOP_PHASE[loop] !== phase && !carried.has(loop)) ? Promise.resolve(undefined) : beat(env.DB, loop, async () => (offReason(switches, loop) && { switched_off: offReason(switches, loop) }) || (loop in LOOP_PHASE && await paced(env.DB, loop, cycle, knobConfig, tuningNow)) || guard(loop, fn), { everyMin: loop in LOOP_PHASE && caps.rotate ? HEAVY_CADENCE_MIN : 10 }).then(r => { console.log(loop, JSON.stringify(r === undefined ? null : r)); return r; });
       const steps = [], step = (loop, fn) => { steps.push([loop, fn]); };
       const tenant = env.TENANT || config.org_slug || 'default';
       const repos = config.github_repos || (env.GITHUB_REPOS ? String(env.GITHUB_REPOS).split(',') : []);
@@ -143,6 +148,7 @@ export default {
       await recordSpend(env.DB, { meters: freeTier.meters, error: freeTier.error || null, config, env, now: new Date() });  // SPEND-SOFT-1: today's estimated bill and the throttle level every later step reads
       if (new Date().getUTCMinutes() < 10) { const g = await roiGate(env.DB, env, config).catch(e => ({ error: String(e && e.message).slice(0, 120) })); if (g && g.error) console.error('roi gate:', g.error); }  // ROI-SELF-1: hourly, the system's own verdict on paying  // READ-BUDGET-8: an item is filed once a day per resource when a free limit is projected to pass 70%
       await decisionSafely(() => recordGovernor(env.DB, freeTier));  // DECISIONS-1: the level just set is a decision, scored at a later sample
+      if ((await lastDrill(env.DB).catch(() => ({ due: false }))).due) await b('kill-drill', () => drill(env.DB, { env }));  // KILL-SWITCH-1: once a day the global switch is turned on, checked, turned off in every case and the test recorded
       await b('credentials', () => refreshDue(env.DB, env));  // AUTH-1: refresh runs first so nothing lapses
       const t = await getToken(env.DB, env, tenant, 'github-app').catch(e => ({ ok: false, error: e && e.message }));  // one token for the lane and the executor, minted from the GitHub App (a bound GITHUB_TOKEN is only a fallback)
       const token = (t && t.ok && t.token) || env.GITHUB_TOKEN || '';
@@ -153,8 +159,14 @@ export default {
       await b('knowledge-graph', () => datagraphStep({ db: env.DB, config, ensureItem }));  // DATAGRAPH-1: every table of this system's own D1 becomes a graph (rows are nodes, references and mentioned ids are edges), kept bi-temporally; hubs, communities, bridges and orphans are read each pass, Adamic-Adar link leads are settled against later data, and a mostly unconnected kind files KG-ORPHANS-<kind>
       await b('graph-ai', () => graphAiStep({ db: env.DB, ai: gov.ai || null, config, spend: spendNow, ensureItem }));  // KGRAPH-AI-1: embeddings, extracted relations and community summaries on new graph nodes, scaled by the spend throttle
       await b('progress', () => progressStep({ db: env.DB, config, token, ensureItem }));  // PROGRESS-1: release cadence monitor; a slow system has its producers dispatched, a stalled one files STALL-<system>
-      await b('freshness', () => watchFreshness({ token, repo: main, siteUrl: env.PUBLIC_ORIGIN || 'https://ultrastable.io' }));  // LIVE-FRESH-2: a stale published snapshot re-dispatches its own publisher
+      await b('freshness', () => watchFreshness({ token, repo: main, siteUrl: env.PUBLIC_ORIGIN || 'https://ultrastable.io' }));
+      await b('recency', () => probeStamps({ siteUrl: env.PUBLIC_ORIGIN || 'https://ultrastable.io' }));  // RECENCY-PROBE-1: every live page keeps its stamp  // LIVE-FRESH-2: a stale published snapshot re-dispatches its own publisher
+      if (new Date().getUTCMinutes() < 10) await b('gh-only', async () => { const loops = config.gh_only || [], r = await watchGhOnly({ token, loops }); await declaredItems(env.DB, 'GHONLY', ghOnlyFailures(r, loops), loops.map(l => l.repo)); return r; });  // GH-ONLY-WATCH-1: GitHub-only loops get a second clock and go live the hour Pages turns on
       if (new Date().getUTCMinutes() % 30 < 10) await b('tenant-deploy', () => watchTenantDeploys({ token, repo: main }));  // TENANT-DEPLOY-1: a tenant repository's merge ships within the hour (twice an hour, ~4 subrequests)
+      if (new Date().getUTCMinutes() < 10) {  // DECLARED-LIVE-1: hourly, from this one cron
+        await b('tenant-pulse', async () => { const r = await pulseTenants({ targets: config.tenant_pulse || [] }); await declaredItems(env.DB, 'PULSE', r.failed, (config.tenant_pulse || []).map(x => x.id)); return r; });  // every tenant back end has a second route to run besides its own cron
+        await b('repo-visibility', async () => { const a = await getToken(env.DB, env, tenant, 'github-admin').catch(() => null); const r = await reconcileVisibility({ token: a && a.ok ? a.token : '', repos: config.repo_visibility || [] }); await declaredItems(env.DB, 'VIS', r.status === 'drift' ? r.drift.filter(d => !r.fixed.some(f => d.startsWith(f + ':'))) : [], (config.repo_visibility || []).map(x => x.repo)); return r; });  // declared visibility wins over drift
+      }
       step('executor', async () => { const r = await runExecutor({ ...env, TENANT: env.TENANT || config.org_slug, AI: gov.ai || undefined, GITHUB_DISPATCH_TOKEN: token || env.GITHUB_DISPATCH_TOKEN, GITHUB_REPO: env.GITHUB_REPO || repos[0] }); await noteExecutor(env.DB, r); return r; });
       step('gate', async () => { const g = await runGate({ token, repos }); await gateCard(env.DB, g, { origin: env.PUBLIC_ORIGIN || '' }); return g; });  // ZERO-MINUTES-1, Q-GATE-403
       const ghBudget = githubBudget(env.GITHUB_CALLS_PER_TICK || config.github_calls_per_tick);  // GITHUB-BUDGET-1: one GitHub call budget for the lane and the handoffs of this tick (default 40)
@@ -214,6 +226,8 @@ export default {
       if (!hit) return Response.json({ routed: false, merge_now: Boolean(mn) }, { status: 202 });
       const ft = await freeTierLevel(env.DB, Date.now(), planOf(config, env)).catch(() => null);  // FREE-TIER-1: an event never wakes an extra tick (model calls, D1 reads) once the day's free allowance is at risk; the 10-minute tick still takes the item
       if (ft && ft.level !== 'ok') return Response.json({ routed: false, throttled: ft.level, ...hit }, { status: 202 });
+      const wk = await wakeAllowed(env.DB, { config, now: Date.now() });  // WAKE-BUDGET-1: at most one woken tick between two cron ticks, none while the rows-read budget is breached
+      if (!wk.ok) return Response.json({ routed: false, throttled: wk.why, ...hit }, { status: 202 });
       const work = aiFor(env).then(g => runTick(env.DB, { config, env: presence(env), wake: hit.role, ai: g.ai, budget: g.state }));
       if (ctx && ctx.waitUntil) ctx.waitUntil(work); else await work;
       return Response.json({ routed: true, ...hit }, { status: 202 });
@@ -298,6 +312,9 @@ export default {
     if (url.pathname === '/api/live/changes') { try { const rs = config.github_repos || (env.GITHUB_REPOS ? String(env.GITHUB_REPOS).split(',') : []); return Response.json(await readLiveChanges(env.DB, rs.find(r => r.endsWith('/ultrastable')) || rs[0] || null), { headers: { 'cache-control': 'public, max-age=60' } }); } catch (e) { return d1Unavailable(e); } }  // LIVE-FRESH-1
     if (url.pathname === '/api/roi') { try { return Response.json(await readRoi(env.DB, { env, config }), { headers: { 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' } }); } catch (e) { return d1Unavailable(e); } }  // ROI-1
     if (url.pathname === '/api/decisions') { try { return Response.json(await readDecisions(env.DB), { headers: { 'cache-control': 'public, max-age=60', 'access-control-allow-origin': '*' } }); } catch (e) { return d1Unavailable(e); } }  // DECISIONS-1
+    if (url.pathname === '/api/plans' && request.method === 'GET') {  // PLAN-1: every plan, its task tree and its gate verdict
+      return new Response(JSON.stringify(await readPlans(env.DB)), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=60' } });
+    }
     if (url.pathname === '/api/goals' && request.method === 'GET') {  // GOALS-READS-1: readGoals scans 14 days of samples and the loop beats (tens of thousands of D1 rows read), so the answer is cached at the edge for 10 minutes and a failed refresh serves the last good copy
       const cache = typeof caches !== 'undefined' ? caches.default : null, key = new Request(url.origin + '/api/goals', { method: 'GET' });
       try { const hit = cache && await cache.match(key); if (hit) return hit; } catch (e) { /* allow-silent: a cache read miss falls through to the D1 read below */ console.error('goals cache read failed', String(e)); }
@@ -331,7 +348,7 @@ export default {
     }
     if (url.pathname === '/' && request.method === 'GET' && env.PUBLIC_HEALTH_ONLY === '1') {  // FULLSTACK-1: a health-only system still has a public front end
       let last; try { last = await lastTickForHealth(env.DB); } catch (e) { return d1Unavailable(e); }
-      return publicPage({ name: config.org_slug, last, ignition: await readIgnition(env.DB).catch(() => null) });
+      return publicPage({ name: config.org_slug, last, ignition: await readIgnition(env.DB).catch(() => null), footer: footerHtml(env, config), statements: seedStatements(env, config, url), head: seedJsonLd(env, config, url) });
     }
     if (url.pathname === '/health') {
       if (halted(config, env)) return Response.json({ ok: true, halted: true, org: config.org_slug, why: 'HALT-1: the owner stopped every loop; pages keep serving' });
@@ -340,7 +357,10 @@ export default {
       const released = await claimsReleasedUnworked24h(env.DB, Date.now()).catch(() => null);  // workers#173 closing probe, target 0
       const cutover = await healthView(env.DB, env).catch(() => null);  // ACCOUNT-SPLIT-2: read by the peer account's tick every beat
       const ign = await readIgnition(env.DB).catch(() => null);  // SEED-AUTONOMY-1: the stage this system read for itself, so the launcher can tell ticking from autonomous without another route
-      return Response.json({ ok, org: config.org_slug, last_tick: last || null, claims_released_unworked_24h: released, cutover, ignition: ign ? { stage: ign.stage, since: ign.since, at: ign.at, blocking: ign.blocking ? { stage: ign.blocking.stage, why: String(ign.blocking.why || '').slice(0, 400) } : null } : null }, { status: ok || (cutover && cutover.slot !== 'primary') ? 200 : 503 });
+      // US-11-R01: the fields every member of a fleet reports, as core/org/index.js does: the halt branch and the D1-unavailable branch returned above,
+      // so a body that gets here is enabled and has its database binding.
+      return Response.json({ ok, status: ok ? 'ok' : 'degraded', org: config.org_slug, worker: config.org_slug ?? null, version: config.version ?? null, enabled: true, bindings_ok: true,
+        last_tick: last || null, claims_released_unworked_24h: released, cutover, ignition: ign ? { stage: ign.stage, since: ign.since, at: ign.at, blocking: ign.blocking ? { stage: ign.blocking.stage, why: String(ign.blocking.why || '').slice(0, 400) } : null } : null }, { status: ok || (cutover && cutover.slot !== 'primary') ? 200 : 503 });
     }
     if (url.pathname === '/live' || url.pathname === '/metrics/criticality.json') {  // CRITICALITY-1: k_eff of the last tick
       const c = await readCriticality(env.DB);
@@ -396,3 +416,25 @@ function presence(env) {
 
 const lastTick = db => db.prepare(
   `SELECT id, started_at, finished_at, steps_completed, steps_total, report, errors FROM tick_runs ORDER BY id DESC LIMIT 1`).first();
+
+// DECLARED-LIVE-1: one item per failing target, closed by the next reading that finds it in order. Lines start with "<id>:".
+async function declaredItems(db, prefix, failing, all) {
+  const bad = new Map(failing.map(l => [String(l).split(':')[0], String(l)]));
+  for (const id of all) {
+    const item = `${prefix}-${String(id).replace(/[^A-Za-z0-9-]+/g, '-')}`;
+    if (bad.has(id)) await ensureItem(db, { id: item, kind: 'fix', owner_role: 'operations', priority: 1, title: `${prefix === 'PULSE' ? 'Tenant back end did not answer its hourly pulse' : prefix === 'GHONLY' ? 'GitHub-only loop could not be read or dispatched by the tick' : 'Repository visibility drifted from its declaration'}: ${bad.get(id)}`.slice(0, 400),
+      done_check: `the next ${prefix === 'PULSE' ? 'tenant-pulse' : prefix === 'GHONLY' ? 'gh-only' : 'repo-visibility'} pass reads ${id} in order`, closing_probe: `declared:${prefix}:${id}` }).catch(e => console.error('declared item', e && e.message));
+    else await db.prepare(`UPDATE items SET status='done', disposition=?, updated_at=? WHERE id=? AND status NOT IN ('done','superseded','cancelled')`).bind(`probe green: declared:${prefix}:${id}`, new Date().toISOString(), item).run().catch(() => null);
+  }
+}
+
+// RECENCY-1: every tenant response says when the system last updated (its newest finished tick) and how often it updates, unless a route stamped its own time.
+export default {
+  ...app,
+  async fetch(request, env, ctx) {
+    const res = await app.fetch(request, env, ctx);
+    if (!env || !env.DB || res.headers.has('x-updated-at')) return res;
+    const row = await lastTick(env.DB).catch(() => null);
+    return stamp(res, tickRecency(row));
+  },
+};
