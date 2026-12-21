@@ -127,3 +127,24 @@ test('PR-NEVER-LOSE-1: when the head cannot be pinned the PR stays open', async 
   const r = await sweepOpenLoops({ token: 't', repos: ['o/r'], fetch: f, now: NOW });
   assert.equal(r.superseded, undefined); assert.ok(!a.calls.includes('PATCH /repos/o/r/pulls/5'));
 });
+test('ZHC-R3: a behind PR on a non-strict base is not refreshed (no CI rerun churn); a strict base still is', async () => {
+  const a = fake({ prs: [pr], detail: { ...pr, mergeable: true, mergeable_state: 'behind' } });
+  await sweepOpenLoops({ token: 't', repos: ['o/r'], fetch: a.f, now: NOW });
+  assert.ok(!a.calls.includes('PUT /repos/o/r/pulls/5/update-branch'));
+  const b = fake({ prs: [pr], detail: { ...pr, mergeable: true, mergeable_state: 'behind' } });
+  await sweepOpenLoops({ token: 't', repos: ['o/r'], fetch: b.f, now: NOW, strictRepos: ['o/r'] });
+  assert.ok(b.calls.includes('PUT /repos/o/r/pulls/5/update-branch'));
+});
+
+test('CCR-PREFIX-1: a cloud session branch (ccr-<id>-<rand>) gets an SLA stage and a sweeper clock like claude/ and agent/', async () => {
+  const { prTier } = await import('../src/sla.js');
+  assert.equal(prTier({ ageMin: 400, idleMin: 300, state: 'dirty', branch: 'ccr-0a1b2c3d-xyz789' }), 'supersede');
+  assert.equal(prTier({ ageMin: 400, idleMin: 5, state: 'dirty', branch: 'ccr-0a1b2c3d-xyz789' }), 'act');
+  assert.equal(prTier({ ageMin: 400, idleMin: 300, state: 'clean', branch: 'ccr-0a1b2c3d-xyz789' }), 'ok');
+  const c = { number: 31, head: { ref: 'ccr-0a1b2c3d-xyz789', sha: 'c1' }, created_at: '2026-11-13T00:00:00Z', updated_at: '2026-11-13T06:00:00Z' };
+  const { f, calls } = fake({ prs: [c], detail: { ...c, state: 'open', mergeable_state: 'dirty' }, files: [{ filename: 'src/a.js' }], mergesStatus: 409 });
+  const r = await sweepOpenLoops({ token: 't', repos: ['o/r'], fetch: f, now: NOW });
+  assert.deepEqual(r.superseded, ['o/r#31']);
+  assert.deepEqual(r.sla_ported, [{ repo: 'o/r', number: 31, branch: 'ccr-0a1b2c3d-xyz789' }]);
+  assert.ok(calls.includes('PATCH /repos/o/r/pulls/31'));
+});
