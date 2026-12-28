@@ -4,13 +4,14 @@
 // For each open PR on a client branch: refresh a stale branch, merge when green, and once it is older than maxAgeH file one tracked item (Q-OPENLOOP-<repo>-<n>) with owner, trigger and probe.
 // For each issue still labelled claimed/dispatched past maxAgeH: release the claim so the executor re-takes it. Returns open_loop_age_hours, the probe value (target 0).
 import { notGreen } from './greenguard.js';
+import { heldByComment } from './holds.js';  // HOLD-COMMENT-1
 import { ghFetch, mergedAnyway } from './ghfetch.js';  // GH-RETRY-1
 import { reconcile, makeGh, latency } from './mergenow.js';
 import { prTier, portItemId } from './sla.js';  // SLA-1
 import { safeClose } from './prsafe.js';  // PR-NEVER-LOSE-1
 const API = 'https://api.github.com';
 // BRANCH-ROOT-CAUSE-1: `worker/` branches (the Worker executor's own PRs) were never swept, so they sat blocked; every automation prefix is swept.
-const CLIENT_PREFIX = ['claude/', 'agent/', 'worker/', 'parked/', 'dependabot/'];  // PARKED-PR-1: the branch reaper parks as parked/<name> and the completion sweep opens a PR for it; without this prefix those PRs had no clock (23 overdue, fleet red every 10 min).  // DEP-LOOP-1: dependency updates merge on green like any client PR (GREEN-GUARD-1 applies)
+const CLIENT_PREFIX = ['claude/', 'agent/', 'worker/', 'parked/', 'ccr-', 'dependabot/'];  // CCR-PREFIX-1: cloud sessions push ccr-<id>-<rand>; #2514 and #2848 had no sweeper clock, SLA stage or stall alarm without it.  // PARKED-PR-1: the branch reaper parks as parked/<name> and the completion sweep opens a PR for it; without this prefix those PRs had no clock (23 overdue, fleet red every 10 min).  // DEP-LOOP-1: dependency updates merge on green like any client PR (GREEN-GUARD-1 applies)
 export async function gh(f, token, method, path, body) {
   const r = await ghFetch(f, API + path, { method, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'ultrastable-sweeper', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   const t = await r.text();
@@ -26,7 +27,7 @@ const hours = (iso, now) => Math.max(0, (now - Date.parse(iso)) / 36e5);
 // PR-LATENCY-1: a PR open longer than stallMin minutes is a stall (alarm), whatever its state.
 export const PR_STALL_MIN = 15;
 export const PR_LATENCY_DDL = ['ALTER TABLE sweeper_runs ADD COLUMN merge_p50_min REAL', 'ALTER TABLE sweeper_runs ADD COLUMN merge_p95_min REAL', 'ALTER TABLE sweeper_runs ADD COLUMN oldest_open_pr_min REAL', 'ALTER TABLE sweeper_runs ADD COLUMN stalled_prs INTEGER NOT NULL DEFAULT 0'];
-export async function sweepOpenLoops({ token, repos = [], fetch: f = fetch, now = Date.now(), maxAgeH = 24, laneOwned = ['ultrastable/ultrastable'], stallMin = PR_STALL_MIN }) {
+export async function sweepOpenLoops({ token, repos = [], fetch: f = fetch, now = Date.now(), maxAgeH = 24, laneOwned = ['ultrastable/ultrastable'], stallMin = PR_STALL_MIN, strictRepos = [] }) {
   const out = { status: 'ok', merged: [], refreshed: [], reconciled: [], filed: [], lane_owned: [], released: [], errors: [], open_loop_age_hours: 0, stalled: [], pr_latency: null };
   let reconciles = 0;
   if (!token) return { ...out, status: 'no-token' };
@@ -38,7 +39,9 @@ export async function sweepOpenLoops({ token, repos = [], fetch: f = fetch, now 
         const tag = `${repo}#${p.number}`;
         let d = (await gh(f, token, 'GET', `/repos/${repo}/pulls/${p.number}`)).json || p;
         if (d.draft) { const r = await gh(f, token, 'POST', `/repos/${repo}/pulls/${p.number}/ready_for_review`); if (r.ok) d = (await gh(f, token, 'GET', `/repos/${repo}/pulls/${p.number}`)).json || d; }
-        if (d.mergeable_state === 'behind') { const u = await gh(f, token, 'PUT', `/repos/${repo}/pulls/${p.number}/update-branch`); if (u.ok) out.refreshed.push(tag); }
+        // ZHC-R3 (#2668): 'behind' is only worth an update-branch (a full CI rerun) when the base requires an up-to-date head; a non-strict ruleset
+        // merges a behind PR as is, so refreshing it was churn that restarted checks on every merge to main. strictRepos lists the strict ones.
+        if (d.mergeable_state === 'behind' && strictRepos.includes(repo)) { const u = await gh(f, token, 'PUT', `/repos/${repo}/pulls/${p.number}/update-branch`); if (u.ok) out.refreshed.push(tag); }
         // MERGE-NOW-1: a conflict on generated files or claim values is reconciled here too (one per pass), not left for a person or the daily lane
         // STALL-ACT-1 (Rowan 2026-11-21, six-hour PRs): the one reconcile slot per pass was taken every pass by the same failing PR (#1746: code-conflict / ref 422),
         // so every other dirty PR starved for hours. Now each dirty PR gets its own try (up to 4 per pass); one that cannot be reconciled and is a bot-made
@@ -75,7 +78,8 @@ export async function sweepOpenLoops({ token, repos = [], fetch: f = fetch, now 
         }
         // HOLD-LABEL-1 (US-33-R13): a pull request labelled `hold` is never merged here; it keeps its clock and its open-loop item below
         const labelled = [...((d && d.labels) || []), ...(p.labels || [])].some(l => l && l.name === 'hold');
-        const hold = labelled ? 'hold' : d.mergeable_state === 'clean' ? await notGreen(f, token, repo, d.head && d.head.sha, (ff, t, m, path) => gh(ff, t, m, path)) : null;  // GREEN-GUARD-1
+        // HOLD-COMMENT-1 (US-33-R103): a HOLD: comment holds a pull request the sweeper would merge, read before the green guard is asked
+        const hold = labelled ? 'hold' : d.mergeable_state === 'clean' ? ((await heldByComment((m, path) => gh(f, token, m, path), repo, p.number)) || await notGreen(f, token, repo, d.head && d.head.sha, (ff, t, m, path) => gh(ff, t, m, path))) : null;  // GREEN-GUARD-1
         if (hold) out.held = [...(out.held || []), `${tag} ${hold}`];
         if (d.mergeable_state === 'clean' && !hold) {
           const m = await gh(f, token, 'PUT', `/repos/${repo}/pulls/${p.number}/merge`, { merge_method: 'squash' });
