@@ -115,15 +115,24 @@ export const ADAPTERS = [
   { id: 'workers-ai-glm', model: '@cf/zai-org/glm-4.7-flash', family: 'glm', price: 0.4605, extra: { reasoning_effort: 'low', max_tokens: 8000 } },
   { id: 'workers-ai-llama', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', family: 'llama', price: 2.546, extra: { max_tokens: 3000 } },
   { id: 'workers-ai-qwen-coder', model: '@cf/qwen/qwen2.5-coder-32b-instruct', family: 'qwen', price: 1e6, extra: { max_tokens: 7000 } },
+  // LADDER-1: reasoning models answer in choices[0].message.content; they need room (8000 tokens) so reasoning cannot exhaust the reply. Price unknown, so after the priced rows.
+  { id: 'workers-ai-gpt-oss', model: '@cf/openai/gpt-oss-20b', family: 'openai', price: 1e6, extra: { max_tokens: 8000 } },
+  { id: 'workers-ai-qwen3', model: '@cf/qwen/qwen3.8-27b', family: 'qwen', price: 1e6, extra: { max_tokens: 8000 } },
 ];
 
 // MODEL-REPLY-1: Workers AI may return an already-parsed object in `response`; callers need a string (parseJson called t.indexOf on it).
-const text = r => { const v = (r && (r.response || (r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content))) || ''; return typeof v === 'string' ? v : JSON.stringify(v); };
+const text = r => { const empty = x => x == null || x === '' || (typeof x === 'object' && !Object.keys(x).length); const v = r && (!empty(r.response) ? r.response : (r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content)); return empty(v) ? '' : (typeof v === 'string' ? v : JSON.stringify(v)); };
+
+// LOOP-SHIP-1: the router's default cap (8,000 free neurons a day) stopped the code agent by noon on 2026-11-26: six orchestrator runs failed with
+// 'daily free neurons used' and the loops merged nothing while sessions merged 13. The account is on Workers Paid, so neurons past the free 10,000
+// are billed at about $0.011 per 1,000. The code agent gets its own cap (AI_CODE_NEURONS_DAY, default 150,000, roughly $1.50 a day), well inside the
+// ~$5/day soft throttle; HALT and the budget governor still apply.
+export function codeNeuronCap(env) { const n = Number(env && env.AI_CODE_NEURONS_DAY); return Number.isFinite(n) && n > 0 ? n : 150000; }
 
 export async function invoke(env, adapter, prompt) {
   // AI-ROUTER-1: one adapter through core/airouter: identical prompts come from cache, cost and pass rate are recorded. The JSON check is the quality gate (a bad reply is never cached).
   const { max_tokens, ...extra } = adapter.extra || {};
-  const r = await routeChat(env, { kind: 'codeagent', models: [{ id: adapter.id, model: adapter.model, extra }], messages: [{ role: 'user', content: prompt }], maxTokens: max_tokens || 3000, verify: t => { parseJson(t); return true; } });
+  const r = await routeChat(env, { kind: 'codeagent', models: [{ id: adapter.id, model: adapter.model, extra }], messages: [{ role: 'user', content: prompt }], maxTokens: max_tokens || 3000, config: { neurons_day_cap: codeNeuronCap(env) }, verify: t => { parseJson(t); return true; } });
   return r.text;
 }
 
